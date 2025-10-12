@@ -9,11 +9,11 @@ import PyPDF2
 import numpy as np
 import faiss
 import google.generativeai as genai
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import json
 
 # Import all models
-from models import db, User, Workspace, PDFFile, TextChunk, Quiz, Question, AnswerOption, UserQuestionPerformance
+from models import db, User, Workspace, PDFFile, TextChunk, Quiz, Question, AnswerOption, UserQuestionPerformance, StudyPlanDay
 
 load_dotenv()
 
@@ -46,47 +46,58 @@ def chunk_text(text, chunk_size=1000, chunk_overlap=200):
         start += chunk_size - chunk_overlap
     return chunks
 
-def process_and_embed(text_content, pdf_file_record):
-    """Chunks text, creates embeddings, builds a FAISS index, and saves everything."""
+# This is the new, refactored embedding function
+def process_and_add_to_index(text_content, pdf_file_record, workspace):
+    """Chunks text, creates embeddings, and adds them to the workspace's unified FAISS index."""
     print("Step 1: Chunking text...")
     text_chunks = chunk_text(text_content)
-
-    print(f"Step 2: Generating embeddings for {len(text_chunks)} chunks...")
-    # Use the 'text-embedding-004' model
+    
+    # --- ADD THIS CHECK ---
+    # If the document has no text, stop here and raise an error.
+    if not text_chunks or all(not chunk.strip() for chunk in text_chunks):
+        raise ValueError("The document appears to be empty or contains no extractable text.")
+    # --- END OF CHECK ---
+    
+    print(f"Step 2: Generating embeddings for {len(text_chunks)} new chunks...")
     result = genai.embed_content(
         model="models/text-embedding-004",
         content=text_chunks,
         task_type="RETRIEVAL_DOCUMENT"
     )
-    embeddings = result['embedding']
+    embeddings = np.array(result['embedding']).astype('float32')
+    
+    # ... (The rest of the function remains the same)
+    index = None
+    if workspace.faiss_index_path and os.path.exists(workspace.faiss_index_path):
+        print(f"Loading existing FAISS index from {workspace.faiss_index_path}")
+        index = faiss.read_index(workspace.faiss_index_path)
+    else:
+        print("Creating new FAISS index.")
+        embedding_dimension = embeddings.shape[1]
+        index = faiss.IndexFlatL2(embedding_dimension)
 
-    # Convert to numpy array
-    embeddings_np = np.array(embeddings).astype('float32')
+    index_offset = index.ntotal
+    index.add(embeddings)
+    print(f"Added {len(embeddings)} vectors. Index now contains {index.ntotal} vectors.")
 
-    # FAISS index setup (Gemini 'text-embedding-004' has 768 dimensions)
-    embedding_dimension = embeddings_np.shape[1]
-    index = faiss.IndexFlatL2(embedding_dimension)
-    index.add(embeddings_np)
+    if not workspace.faiss_index_path:
+        faiss_index_path = os.path.join(app.config['UPLOAD_FOLDER'], f"workspace_{workspace.id}.faiss")
+        workspace.faiss_index_path = faiss_index_path
+    
+    faiss.write_index(index, workspace.faiss_index_path)
+    print(f"Saved updated index to {workspace.faiss_index_path}")
 
-    print("Step 3: Saving FAISS index and text chunks to DB...")
-    # Save FAISS index to disk
-    faiss_index_path = os.path.join(app.config['UPLOAD_FOLDER'], f"index_{pdf_file_record.id}.faiss")
-    faiss.write_index(index, faiss_index_path)
-
-    # Update the PDFFile record with the path
-    pdf_file_record.faiss_index_path = faiss_index_path
-
-    # Save text chunks to the database
     for i, chunk_content in enumerate(text_chunks):
         new_chunk = TextChunk(
             content=chunk_content,
             pdf_file_id=pdf_file_record.id,
-            faiss_index=i
+            faiss_index=(index_offset + i)
         )
         db.session.add(new_chunk)
-
+    
     db.session.commit()
     print("--- Processing Complete ---")
+
 # Decorator to protect routes that require a login
 def login_required(f):
     @wraps(f)
@@ -189,20 +200,28 @@ def get_workspace(workspace_id):
     return jsonify({
         "id": workspace.id,
         "name": workspace.name,
-        "files": files_data
+        "files": files_data,
+        "has_study_plan": bool(workspace.study_plan_days)
     }), 200
 
 # Create a new workspace
 @app.route('/api/workspaces', methods=['POST'])
-@login_required # Protect this route
+@login_required
 def create_workspace():
     data = request.get_json()
     name = data.get('name')
+    deadline_str = data.get('deadline') # Get the deadline string
 
-    if not name:
-        return jsonify({"error": "Workspace name is required"}), 400
+    if not name or not deadline_str:
+        return jsonify({"error": "Workspace name and deadline are required"}), 400
 
-    new_workspace = Workspace(name=name, user_id=g.user.id)
+    # Convert the deadline string into a Python datetime object
+    try:
+        deadline = datetime.strptime(deadline_str, '%Y-%m-%d')
+    except ValueError:
+        return jsonify({"error": "Invalid date format. Please use YYYY-MM-DD."}), 400
+
+    new_workspace = Workspace(name=name, user_id=g.user.id, deadline=deadline)
     db.session.add(new_workspace)
     db.session.commit()
 
@@ -229,6 +248,7 @@ def delete_workspace(workspace_id):
 
 # --- PDF Processing Route (Updated) ---
 
+# This is the updated upload function
 @app.route('/api/upload_pdf', methods=['POST'])
 @login_required
 def upload_pdf():
@@ -238,21 +258,23 @@ def upload_pdf():
     workspace_id = request.form.get('workspace_id')
     if not workspace_id:
         return jsonify({"error": "No workspace ID provided"}), 400
-    if file.filename == '' or not allowed_file(file.filename):
-        return jsonify({"error": "Invalid file or file type not allowed"}), 400
 
+    # Verify the workspace exists and belongs to the user
     workspace = Workspace.query.filter_by(id=workspace_id, user_id=g.user.id).first()
     if not workspace:
         return jsonify({"error": "Workspace not found or you don't have access"}), 404
 
+    if file.filename == '' or not allowed_file(file.filename):
+        return jsonify({"error": "Invalid file or file type not allowed"}), 400
+
+    # Note: We can add a unique identifier to the filename to avoid collisions
     filename = secure_filename(file.filename)
     filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
     file.save(filepath)
 
-    # Create the initial file record to get an ID
     new_file = PDFFile(filename=filename, workspace_id=workspace.id)
     db.session.add(new_file)
-    db.session.commit()
+    db.session.commit() # Commit here to get new_file.id
 
     try:
         with open(filepath, 'rb') as f:
@@ -260,11 +282,13 @@ def upload_pdf():
             text_content = ""
             for page in reader.pages:
                 text_content += page.extract_text() or ""
-
-        # --- NEW: Call the processing function ---
-        process_and_embed(text_content, new_file)
+            
+            # Call the new processing function with the full workspace object
+            process_and_add_to_index(text_content, new_file, workspace)
 
     except Exception as e:
+        db.session.rollback() # Rollback all changes if processing fails
+        # Clean up created records and file
         db.session.delete(new_file)
         db.session.commit()
         if os.path.exists(filepath):
@@ -298,48 +322,45 @@ def get_file_details(pdf_id):
 
 
 # Summarization Route
-@app.route('/api/summarize', methods=['POST'])
+@app.route('/api/workspace/summarize', methods=['POST'])
 @login_required
-def summarize_pdf():
+def summarize_workspace():
     data = request.get_json()
-    pdf_id = data.get('pdf_file_id')
+    workspace_id = data.get('workspace_id')
 
-    if not pdf_id:
-        return jsonify({"error": "PDF File ID is required"}), 400
+    if not workspace_id:
+        return jsonify({"error": "Workspace ID is required"}), 400
 
-    # Verify user owns the PDF file
-    pdf_file = db.session.query(PDFFile).join(Workspace).filter(
-        PDFFile.id == pdf_id,
-        Workspace.user_id == g.user.id
-    ).first()
+    workspace = Workspace.query.filter_by(id=workspace_id, user_id=g.user.id).first()
+    if not workspace:
+        return jsonify({"error": "Workspace not found"}), 404
 
-    if not pdf_file:
-        return jsonify({"error": "File not found or you don't have access"}), 404
-
-    # Retrieve all text chunks for the document
-    chunks = TextChunk.query.filter_by(pdf_file_id=pdf_id).order_by(TextChunk.faiss_index).all()
-    if not chunks:
-        return jsonify({"error": "No content found for this document to summarize."}), 404
-
-    full_text = "".join([chunk.content for chunk in chunks])
+    # Gather a sample of text from all documents in the workspace
+    files_in_workspace = PDFFile.query.filter_by(workspace_id=workspace.id).all()
+    if not files_in_workspace:
+        return jsonify({"error": "No documents in this workspace to summarize."}), 404
+        
+    all_texts = []
+    char_limit_per_doc = 3000 
+    for pdf_file in files_in_workspace:
+        file_chunks = TextChunk.query.filter_by(pdf_file_id=pdf_file.id).all()
+        file_text = "".join([chunk.content for chunk in file_chunks])
+        all_texts.append(f"--- Content from: {pdf_file.filename} ---\n{file_text[:char_limit_per_doc]}\n")
+    full_text = "\n".join(all_texts)
 
     try:
-        # Construct the prompt for the generative model
         prompt = f"""
-        Please provide a concise, easy-to-read summary of the following document.
-        Focus on the main ideas and key takeaways.
+        Based on the content from multiple documents provided below, generate a single, cohesive summary.
+        The summary should synthesize the key ideas and main topics from all documents into a high-level overview of the entire subject.
 
-        **Document Content:**
+        **Document Contents:**
         {full_text}
         """
-
-        model = genai.GenerativeModel('gemini-1.5-flash-latest')
+        model = genai.GenerativeModel('models/gemini-2.5-flash')
         response = model.generate_content(prompt)
-
         return jsonify({"summary": response.text})
-
     except Exception as e:
-        print(f"Error during summarization: {e}")
+        print(f"Error during workspace summarization: {e}")
         return jsonify({"error": "An error occurred while generating the summary."}), 500
 
 
@@ -347,28 +368,22 @@ def summarize_pdf():
 
 @app.route('/api/chat', methods=['POST'])
 @login_required
-def chat_with_pdf():
+def chat_with_workspace():
     data = request.get_json()
-    pdf_file_id = data.get('pdf_file_id')
+    workspace_id = data.get('workspace_id')
     query = data.get('query')
 
-    if not pdf_file_id or not query:
-        return jsonify({"error": "PDF File ID and query are required"}), 400
+    if not workspace_id or not query:
+        return jsonify({"error": "Workspace ID and query are required"}), 400
 
-    # 1. Verify user owns the PDF file
-    pdf_file = PDFFile.query.join(Workspace).filter(
-        PDFFile.id == pdf_file_id,
-        Workspace.user_id == g.user.id
-    ).first()
+    workspace = Workspace.query.filter_by(id=workspace_id, user_id=g.user.id).first()
 
-    if not pdf_file or not pdf_file.faiss_index_path:
-        return jsonify({"error": "File not found, not processed, or you don't have access"}), 404
+    if not workspace or not workspace.faiss_index_path:
+        return jsonify({"error": "Workspace not found, or no documents have been processed yet."}), 404
 
     try:
-        # 2. Load the FAISS index from disk
-        index = faiss.read_index(pdf_file.faiss_index_path)
-
-        # 3. Embed the user's query
+        index = faiss.read_index(workspace.faiss_index_path)
+        
         query_embedding_result = genai.embed_content(
             model="models/text-embedding-004",
             content=query,
@@ -376,21 +391,19 @@ def chat_with_pdf():
         )
         query_embedding = np.array(query_embedding_result['embedding']).astype('float32').reshape(1, -1)
 
-        # 4. Perform semantic search in FAISS
-        k = 3 # Number of relevant chunks to retrieve
+        k = 5 # Retrieve 5 chunks for more comprehensive context
         distances, indices = index.search(query_embedding, k)
-
-        # 5. Retrieve the actual text chunks from the database
+        
+        # Find the original text chunks from the database using the FAISS indices
         retrieved_chunks = TextChunk.query.filter(
-            TextChunk.pdf_file_id == pdf_file_id,
             TextChunk.faiss_index.in_([int(i) for i in indices[0]])
-        ).all()
+        ).join(PDFFile).filter(PDFFile.workspace_id == workspace_id).all()
+        
+        context = "\n\n".join([f"[From {chunk.pdf_file.filename}]:\n{chunk.content}" for chunk in retrieved_chunks])
 
-        context = "\n\n".join([chunk.content for chunk in retrieved_chunks])
-
-        # 6. Construct the prompt for the generative model
         prompt = f"""
-        Based *only* on the context provided below, answer the user's question. 
+        You are an expert tutor. Based *only* on the context provided from multiple documents below, answer the user's question.
+        Cite which document the information comes from if possible.
         If the context doesn't contain the answer, state that you cannot answer based on the available information.
 
         **Context:**
@@ -400,10 +413,9 @@ def chat_with_pdf():
         {query}
         """
 
-        # 7. Generate the answer using Gemini
-        model = genai.GenerativeModel('gemini-1.5-flash-latest')
+        model = genai.GenerativeModel('models/gemini-2.5-flash')
         response = model.generate_content(prompt)
-
+        
         return jsonify({"answer": response.text})
 
     except Exception as e:
@@ -459,7 +471,7 @@ def generate_quiz():
         ---
         """
 
-        model = genai.GenerativeModel('gemini-1.5-flash-latest')
+        model = genai.GenerativeModel('models/gemini-2.5-flash')
         response = model.generate_content(prompt)
         
         # Clean the response and parse the JSON
@@ -664,60 +676,202 @@ def get_daily_quiz():
 # Study Plan Generation Route (Enhanced)
 @app.route('/api/generate_study_plan', methods=['POST'])
 @login_required
-def generate_study_plan():
+def generate_workspace_study_plan():
     data = request.get_json()
-    pdf_id = data.get('pdf_file_id')
-    deadline_str = data.get('deadline') # New: get the deadline string
+    workspace_id = data.get('workspace_id')
 
-    if not pdf_id or not deadline_str:
-        return jsonify({"error": "PDF File ID and deadline are required"}), 400
+    if not workspace_id:
+        return jsonify({"error": "Workspace ID is required"}), 400
 
-    pdf_file = db.session.query(PDFFile).join(Workspace).filter(
-        PDFFile.id == pdf_id,
-        Workspace.user_id == g.user.id
-    ).first()
+    workspace = Workspace.query.filter_by(id=workspace_id, user_id=g.user.id).first()
+    if not workspace or not workspace.deadline:
+        return jsonify({"error": "Workspace not found or deadline not set"}), 404
+    if workspace.study_plan_days:
+        return jsonify({"error": "A study plan already exists for this workspace."}), 409
 
-    if not pdf_file:
-        return jsonify({"error": "File not found or you don't have access"}), 404
-
-    full_text = "".join([chunk.content for chunk in pdf_file.chunks])
+    # --- THIS IS THE NEW LOGIC FOR GATHERING TEXT ---
     
-    # New: Add date context to the prompt
-    start_date = datetime.utcnow().strftime('%Y-%m-%d')
+    # 1. Get all files in the workspace
+    files_in_workspace = PDFFile.query.filter_by(workspace_id=workspace.id).all()
+    if not files_in_workspace:
+        return jsonify({"error": "No documents in this workspace to create a plan from."}), 404
+        
+    # 2. Loop through each file and get a sample of its text
+    all_texts = []
+    # Set a character limit per document to keep the prompt manageable
+    # For example, 4000 chars from a max of 5 documents = 20000 total chars.
+    char_limit_per_doc = 4000 
+    for pdf_file in files_in_workspace:
+        file_chunks = TextChunk.query.filter_by(pdf_file_id=pdf_file.id).all()
+        file_text = "".join([chunk.content for chunk in file_chunks])
+        
+        # Add the filename and a sample of its content to our list
+        all_texts.append(f"--- Content from: {pdf_file.filename} ---\n{file_text[:char_limit_per_doc]}\n")
+
+    # 3. Join the sampled texts together
+    full_text = "\n".join(all_texts)
+    
+    # --- FIX for DeprecationWarning ---
+    start_date = datetime.now(timezone.utc).strftime('%Y-%m-%d')
+    deadline_str = workspace.deadline.strftime('%Y-%m-%d')
+
+
     
     try:
-        # New, more powerful prompt
         prompt = f"""
-        Act as an expert academic advisor creating a study schedule for a student.
-        The student's course is described in the syllabus text below.
-        The student needs to be prepared by a specific deadline.
+        Act as an expert academic advisor. Based on the syllabus text below, create a structured, day-by-day study plan.
 
         Start Date: {start_date}
         Final Deadline: {deadline_str}
 
-        Your task is to create a realistic, week-by-week study plan that fits within this timeframe.
-        - Analyze the topics and chapters from the syllabus.
-        - Distribute the workload evenly across the weeks. If the timeline is short, make the plan more intensive. If it's long, space things out appropriately.
-        - Structure the output as a single JSON object with a key "study_plan", which is an array of weekly objects.
-        - Each weekly object must have "week", "topic", and an array of "tasks".
+        Your task is to create a realistic daily schedule that fits this timeframe.
+        - Distribute the workload logically across the available days.
+        - **It is absolutely critical that you only return a single, valid JSON object and nothing else.** Do not include markdown formatting like ```json.
+        - The JSON object must have a key "study_plan", which is an array of daily objects.
+        - Each daily object must have a "day", "date" (in YYYY-MM-DD format), "topic", and an array of "tasks".
+
+        Example Format:
+        {{
+        "study_plan": [
+            {{
+            "day": "Day 1",
+            "date": "{start_date}",
+            "topic": "Introduction to Data Science",
+            "tasks": ["Read Chapter 1.", "Take notes on key definitions."]
+            }}
+        ]
+        }}
 
         Syllabus Text:
         ---
         {full_text[:8000]}
         ---
         """
-
-        model = genai.GenerativeModel('gemini-1.5-flash-latest')
+        # --- END OF PROMPT UPDATE ---
+        model = genai.GenerativeModel('models/gemini-2.5-flash')
         response = model.generate_content(prompt)
+
+        # --- FIX for JSON Error with better debugging ---
+        if not response.text:
+            print("AI response was empty. Feedback:", response.prompt_feedback)
+            raise ValueError("The AI returned an empty response, likely due to safety filters on the document's content.")
 
         response_text = response.text.strip().replace('```json', '').replace('```', '')
         plan_data = json.loads(response_text)
 
+        # Before saving the new plan, find and delete all existing plan days for this workspace.
+        existing_plan_days = StudyPlanDay.query.filter_by(workspace_id=workspace.id).all()
+        for day in existing_plan_days:
+            db.session.delete(day)
+
+        for day_data in plan_data['study_plan']:
+            new_day = StudyPlanDay(
+                workspace_id=workspace.id,
+                day=day_data['day'],
+                date=day_data['date'],
+                topic=day_data['topic'],
+                tasks=day_data['tasks'] # Use the setter to automatically JSON encode
+            )
+            db.session.add(new_day)
+        db.session.commit()
+
         return jsonify(plan_data), 200
 
-    except Exception as e:
+    except (ValueError, json.JSONDecodeError) as e:
         print(f"Error generating study plan: {e}")
-        return jsonify({"error": "Failed to generate a study plan from the document."}), 500
+        # This will now print the full AI response object if parsing fails, which helps debug
+        print(f"--- Full AI Response Object ---\n{response}\n---")
+        return jsonify({"error": "Failed to parse a valid study plan from the AI. The document content might be triggering safety filters."}), 500
+    except Exception as e:
+        print(f"An unexpected error occurred: {e}")
+        return jsonify({"error": "An unexpected error occurred."}), 500
+
+@app.route('/api/study-plan/<int:workspace_id>', methods=['GET'])
+@login_required
+def get_study_plan(workspace_id):
+    workspace = Workspace.query.filter_by(id=workspace_id, user_id=g.user.id).first()
+    if not workspace:
+        return jsonify({"error": "Workspace not found"}), 404
+
+    if not workspace.study_plan_days:
+        return jsonify({"error": "No study plan exists for this workspace."}), 404
+
+    # Serialize the stored plan back into the desired JSON format
+    plan_data = {
+        "study_plan": [
+            {
+                "day": day.day,
+                "date": day.date,
+                "topic": day.topic,
+                "tasks": day.tasks
+            }
+            for day in workspace.study_plan_days
+        ]
+    }
+    return jsonify(plan_data), 200
+
+
+@app.route('/api/workspace/<int:workspace_id>/daily_quiz', methods=['GET'])
+@login_required
+def get_workspace_daily_quiz(workspace_id):
+    today = datetime.now(timezone.utc).date()
+
+    # Find questions within this specific workspace that are due for review
+    due_performance_records = UserQuestionPerformance.query.join(
+        Question
+    ).join(Quiz).join(PDFFile).filter(
+        PDFFile.workspace_id == workspace_id,
+        UserQuestionPerformance.user_id == g.user.id,
+        UserQuestionPerformance.next_review_date <= datetime.combine(today, datetime.max.time())
+    ).options(joinedload(UserQuestionPerformance.question)).all()
+
+    if not due_performance_records:
+        return jsonify({"questions": []})
+
+    questions_data = []
+    for record in due_performance_records:
+        q = record.question
+        options_data = [{"id": opt.id, "text": opt.option_text} for opt in q.options]
+        questions_data.append({
+            "id": q.id, "text": q.question_text, "options": options_data,
+            "correct_option_id": next((opt.id for opt in q.options if opt.is_correct), None)
+        })
+
+    return jsonify({"id": "daily", "pdf_file_id": None, "questions": questions_data})
+
+@app.route('/api/workspace/<int:workspace_id>/analytics', methods=['GET'])
+@login_required
+def get_workspace_analytics(workspace_id):
+    # Get all questions associated with this workspace
+    all_questions_in_workspace = db.session.query(Question.id).join(Quiz).join(PDFFile).filter(
+        PDFFile.workspace_id == workspace_id
+    ).all()
+    total_questions = len(all_questions_in_workspace)
+    
+    if total_questions == 0:
+        return jsonify({"total_questions": 0, "learned_questions": 0, "mastered_questions": 0, "accuracy": 0})
+
+    all_question_ids = [q_id for q_id, in all_questions_in_workspace]
+
+    # Get user's performance on those specific questions
+    performances = UserQuestionPerformance.query.filter(
+        UserQuestionPerformance.user_id == g.user.id,
+        UserQuestionPerformance.question_id.in_(all_question_ids)
+    ).all()
+
+    learned_questions = len(performances)
+    # Define "mastered" as having a review interval of 21 days or more
+    mastered_questions = sum(1 for p in performances if p.interval >= 21)
+    
+    # Note: A simple accuracy calculation isn't straightforward without storing every attempt.
+    # We can use mastery as a proxy for performance.
+    
+    return jsonify({
+        "total_questions": total_questions,
+        "learned_questions": learned_questions,
+        "mastered_questions": mastered_questions
+    })
+
 
 # --- Main Entry Point ---
 if __name__ == '__main__':

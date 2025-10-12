@@ -1,10 +1,12 @@
 # Python
 __pycache__/
 venv/
+instance/
 *.pyc
 
 # Environment
 .env
+.db
 
 # Frontend
 /frontend/node_modules/

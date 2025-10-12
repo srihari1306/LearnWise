@@ -47,14 +47,14 @@ function App() {
           </ProtectedRoute>
         }
       />
-      <Route
-        path="/study-plan/:pdfId"
+    <Route
+        path="/study-plan/:workspaceId" // Changed from :pdfId
         element={
-          <ProtectedRoute>
-            <StudyPlanPage />
-          </ProtectedRoute>
+            <ProtectedRoute>
+                <StudyPlanPage />
+            </ProtectedRoute>
         }
-      />
+    />
     </Routes>
   );
 }

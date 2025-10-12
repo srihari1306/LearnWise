@@ -5,6 +5,7 @@ import axios from 'axios';
 export default function QuizPage() {
     const { quizId } = useParams();
     const location = useLocation();
+    const originWorkspaceId = location.state?.workspaceId;
     const [quizData, setQuizData] = useState(null);
     const [currentQuestionIndex, setCurrentQuestionIndex] = useState(0);
     const [selectedAnswers, setSelectedAnswers] = useState({});
@@ -62,11 +63,13 @@ export default function QuizPage() {
                 <div className="bg-gray-800 p-8 rounded-lg text-center">
                     <h2 className="text-3xl font-bold mb-4">Quiz Complete!</h2>
                     <p className="text-xl mb-6">Your score: <span className="font-bold text-green-400">{score.toFixed(2)}%</span></p>
+                    
+                    {/* --- THIS IS THE UPDATED LINK --- */}
                     <Link 
-                        to={quizData.id === 'daily' ? '/dashboard' : `/study/${quizData.pdf_file_id}`} 
+                        to={`/workspace/${originWorkspaceId}`} 
                         className="bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded-md"
                     >
-                        {quizData.id === 'daily' ? 'Back to Dashboard' : 'Back to Study Page'}
+                        Back to Workspace
                     </Link>
                 </div>
             </div>
